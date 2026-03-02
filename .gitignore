@@ -1,0 +1,38 @@
+# Model checkpoints — download separately, do not commit
+checkpoints/
+
+# SAM2 repo clone (if used instead of pip-installed package)
+segment-anything-2/
+sam2/
+
+# Temporary frame extraction cache
+cache.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Debug output
+debug-frames/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
