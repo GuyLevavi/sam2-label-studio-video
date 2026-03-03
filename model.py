@@ -30,13 +30,16 @@ MAX_FRAMES_TO_TRACK = int(os.getenv("MAX_FRAMES_TO_TRACK", 10))
 MAX_CONTEXT_PROMPTS_PER_OBJECT = int(os.getenv("MAX_CONTEXT_PROMPTS_PER_OBJECT", 1))
 
 if DEVICE == "cuda":
-    # use bfloat16 for the entire notebook
-    torch.autocast(device_type="cuda", dtype=torch.bfloat16).__enter__()
-
     if torch.cuda.get_device_properties(0).major >= 8:
         # turn on tfloat32 for Ampere GPUs (https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices)
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+
+# Whether to wrap SAM2 inference calls with bfloat16 autocast.
+# Using a context manager per-call (instead of __enter__() at module load) ensures
+# the autocast is reliably active for every add_new_points / propagate_in_video
+# invocation, including the second and subsequent ones within the same request.
+_USE_BFLOAT16 = DEVICE == "cuda"
 
 
 # build path to the model checkpoint
@@ -271,19 +274,26 @@ class NewModel(LabelStudioMLBase):
         prompts = self.get_prompts(context)
         if not prompts:
             return ModelResponse(predictions=[])
+
+        # Only propagate the object that was just drawn (the last one in context).
+        # All other objects already have their sequences from a previous call; we
+        # pass those through unchanged to avoid duplicating their keyframes.
+        active_ls_id = context["result"][-1]["id"]
+        active_prompts = [p for p in prompts if p["obj_id"] == active_ls_id]
+        if not active_prompts:
+            return ModelResponse(predictions=[])
+
         all_obj_ids = list(
             dict.fromkeys(p["obj_id"] for p in prompts)
         )  # ordered, deduped
         # SAM2 requires integer object IDs; map LS string ids → contiguous ints
         obj_ids = {obj_id: i for i, obj_id in enumerate(all_obj_ids)}
-        # Reverse map: SAM2 integer → LS string id
-        reverse_obj_ids = {i: obj_id for obj_id, i in obj_ids.items()}
 
         # Per-object prompt frame (the keyframe SAM2 will start from for that object)
         obj_prompt_frame = {p["obj_id"]: p["frame_idx"] for p in prompts}
 
-        first_frame_idx = min(p["frame_idx"] for p in prompts)
-        last_frame_idx = max(p["frame_idx"] for p in prompts)
+        first_frame_idx = min(p["frame_idx"] for p in active_prompts)
+        last_frame_idx = max(p["frame_idx"] for p in active_prompts)
         frames_count, duration, fps = self._get_video_metadata(context)
 
         frames_to_track = MAX_FRAMES_TO_TRACK
@@ -311,40 +321,41 @@ class NewModel(LabelStudioMLBase):
             inference_state = get_inference_state(temp_dir)
             predictor.reset_state(inference_state)
 
-            for prompt in prompts:
-                prompt["points"][:, 0] *= width
-                prompt["points"][:, 1] *= height
+            # Pre-compute pixel-scaled points for each active prompt once.
+            scaled_points = {
+                i: prompt["points"] * np.array([width, height], dtype=np.float32)
+                for i, prompt in enumerate(active_prompts)
+            }
 
-                # SAM2 frame indices are relative to the extracted window (starting at 0)
-                relative_frame_idx = prompt["frame_idx"] - first_frame_idx
+            def _register_all_prompts():
+                """Add every active prompt to the current inference_state."""
+                for i, prompt in enumerate(active_prompts):
+                    relative_frame_idx = prompt["frame_idx"] - first_frame_idx
+                    predictor.add_new_points(
+                        inference_state=inference_state,
+                        frame_idx=relative_frame_idx,
+                        obj_id=obj_ids[prompt["obj_id"]],
+                        points=scaled_points[i],
+                        labels=prompt["labels"],
+                    )
 
-                _, _, _ = predictor.add_new_points(
-                    inference_state=inference_state,
-                    frame_idx=relative_frame_idx,
-                    obj_id=obj_ids[prompt["obj_id"]],
-                    points=prompt["points"],
-                    labels=prompt["labels"],
-                )
+            # Propagate only the active (newly-drawn) object.
+            active_sequence = []
+            active_seen_frames = set()
+            sam_obj_id = obj_ids[active_ls_id]
+            start_relative = obj_prompt_frame[active_ls_id] - first_frame_idx
 
-            # Collect propagated sequences per LS object id.
-            # Each object is propagated independently starting from its own prompt
-            # frame so that objects prompted at different frames each get exactly
-            # MAX_FRAMES_TO_TRACK new boxes regardless of other objects' positions.
-            per_obj_sequences = {ls_id: [] for ls_id in all_obj_ids}
+            logger.info(
+                f"Propagating object {active_ls_id} (sam_id={sam_obj_id}) "
+                f"from frame {obj_prompt_frame[active_ls_id]} "
+                f"to {obj_prompt_frame[active_ls_id] + frames_to_track}"
+            )
 
-            # Track which absolute frame indices have already been collected per
-            # object so we don't duplicate frames when propagation ranges overlap.
-            per_obj_seen_frames = {ls_id: set() for ls_id in all_obj_ids}
-
-            for ls_id in all_obj_ids:
-                sam_obj_id = obj_ids[ls_id]
-                start_relative = obj_prompt_frame[ls_id] - first_frame_idx
-
-                logger.info(
-                    f"Propagating object {ls_id} (sam_id={sam_obj_id}) "
-                    f"from frame {obj_prompt_frame[ls_id]} "
-                    f"to {obj_prompt_frame[ls_id] + frames_to_track}"
-                )
+            with torch.autocast(
+                device_type=DEVICE, dtype=torch.bfloat16, enabled=_USE_BFLOAT16
+            ):
+                predictor.reset_state(inference_state)
+                _register_all_prompts()
 
                 for (
                     out_frame_idx,
@@ -359,14 +370,14 @@ class NewModel(LabelStudioMLBase):
                     for i, out_obj_id in enumerate(out_obj_ids_sam):
                         if out_obj_id != sam_obj_id:
                             continue
-                        if real_frame_idx in per_obj_seen_frames[ls_id]:
+                        if real_frame_idx in active_seen_frames:
                             continue
-                        per_obj_seen_frames[ls_id].add(real_frame_idx)
+                        active_seen_frames.add(real_frame_idx)
 
                         mask = (out_mask_logits[i] > 0.0).cpu().numpy()
                         bbox = self.convert_mask_to_bbox(mask)
                         if bbox:
-                            per_obj_sequences[ls_id].append(
+                            active_sequence.append(
                                 {
                                     "frame": real_frame_idx + 1,
                                     "x": bbox["x"],
@@ -384,26 +395,26 @@ class NewModel(LabelStudioMLBase):
                 ctx["id"]: ctx["value"]["sequence"] for ctx in context["result"]
             }
 
-            # Emit one result entry per tracked object.
-            # The context sequence already contains all previously accepted frames;
-            # append only the newly propagated frames so there are no duplicates.
+            # Emit one result entry per object in context.
+            # For the active object: append newly-propagated frames (deduped).
+            # For all others: pass their existing sequence through unchanged.
             result_entries = []
             for ls_id in all_obj_ids:
                 original_sequence = context_sequences.get(ls_id, [])
-                propagated_sequence = per_obj_sequences.get(ls_id, [])
-                # Deduplicate: drop propagated frames whose frame number already
-                # appears in the context sequence (avoids re-appending frames that
-                # were propagated in a previous call and saved by the user).
-                existing_frames = {s["frame"] for s in original_sequence}
-                new_frames = [
-                    s for s in propagated_sequence if s["frame"] not in existing_frames
-                ]
+                if ls_id == active_ls_id:
+                    existing_frames = {s["frame"] for s in original_sequence}
+                    new_frames = [
+                        s for s in active_sequence if s["frame"] not in existing_frames
+                    ]
+                    sequence = original_sequence + new_frames
+                else:
+                    sequence = original_sequence
                 result_entries.append(
                     {
                         "value": {
                             "framesCount": frames_count,
                             "duration": duration,
-                            "sequence": original_sequence + new_frames,
+                            "sequence": sequence,
                         },
                         "from_name": from_name,
                         "to_name": to_name,

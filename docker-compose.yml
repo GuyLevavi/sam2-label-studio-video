@@ -1,6 +1,17 @@
 version: "3.8"
 
 services:
+  label_studio:
+    container_name: label_studio
+    image: heartexlabs/label-studio:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - "./data/label-studio:/label-studio/data"
+    environment:
+      - LABEL_STUDIO_LOCAL_FILES_SERVING_ENABLED=true
+      - LABEL_STUDIO_LOCAL_FILES_DOCUMENT_ROOT=/label-studio/data/media
+
   segment_anything_2_video:
     container_name: segment_anything_2_video
     image: humansignal/segment_anything_2_video:v0
@@ -8,34 +19,44 @@ services:
       context: .
       args:
         TEST_ENV: ${TEST_ENV}
+    depends_on:
+      - label_studio
     environment:
-      # specify these parameters if you want to use basic auth for the model server
-      - BASIC_AUTH_USER=
-      - BASIC_AUTH_PASS=
-      # set the log level for the model server
-      - LOG_LEVEL=DEBUG
-      # any other parameters that you want to pass to the model server
-      - ANY=PARAMETER
-      # specify the number of workers and threads for the model server
+      # Label Studio connection — update URL to match your host IP (not localhost)
+      - LABEL_STUDIO_URL=${LABEL_STUDIO_URL:-http://label_studio:8080}
+      - LABEL_STUDIO_API_KEY=${LABEL_STUDIO_API_KEY}
+
+      # SAM2 model config and checkpoint (files must exist in ./checkpoints/)
+      - MODEL_CONFIG=${MODEL_CONFIG:-configs/sam2.1/sam2.1_hiera_t.yaml}
+      - MODEL_CHECKPOINT=${MODEL_CHECKPOINT:-sam2.1_hiera_tiny.pt}
+
+      # Device: 'cuda' (recommended) or 'cpu'
+      - DEVICE=${DEVICE:-cuda}
+
+      # How many frames to propagate forward from each prompted keyframe
+      - MAX_FRAMES_TO_TRACK=${MAX_FRAMES_TO_TRACK:-10}
+
+      # How many most-recent keyframes per object to use as SAM2 prompts.
+      # Keeping this at 1 prevents the extraction window from growing unboundedly.
+      - MAX_CONTEXT_PROMPTS_PER_OBJECT=${MAX_CONTEXT_PROMPTS_PER_OBJECT:-1}
+
+      # Model server settings
       - WORKERS=1
       - THREADS=8
-      # specify the model directory (likely you don't need to change this)
+      - LOG_LEVEL=INFO
       - MODEL_DIR=/data/models
-      # specify device
-      - DEVICE=cuda  # or 'cpu' (coming soon)
-      # SAM2 model config
-      - MODEL_CONFIG=sam2_hiera_l.yaml
-      # SAM2 checkpoint
-      - MODEL_CHECKPOINT=sam2_hiera_large.pt
 
-      # Specify the Label Studio URL and API key to access
-      # uploaded, local storage and cloud storage files.
-      # Do not use 'localhost' as it does not work within Docker containers.
-      # Use prefix 'http://' or 'https://' for the URL always.
-      # Determine the actual IP using 'ifconfig' (Linux/Mac) or 'ipconfig' (Windows).
-      - LABEL_STUDIO_URL=
-      - LABEL_STUDIO_API_KEY=
+      # Optional basic auth for the model server
+      - BASIC_AUTH_USER=
+      - BASIC_AUTH_PASS=
     ports:
       - "9090:9090"
     volumes:
       - "./data/server:/data"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
