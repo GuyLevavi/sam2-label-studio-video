@@ -278,27 +278,25 @@ class NewModel(LabelStudioMLBase):
         obj_ids = {obj_id: i for i, obj_id in enumerate(all_obj_ids)}
         # Reverse map: SAM2 integer → LS string id
         reverse_obj_ids = {i: obj_id for obj_id, i in obj_ids.items()}
-        # find the last frame index
-        first_frame_idx = min(p["frame_idx"] for p in prompts) if prompts else 0
-        last_frame_idx = max(p["frame_idx"] for p in prompts) if prompts else 0
-        frames_count, duration, fps = self._get_video_metadata(context)
 
-        logger.debug(
-            f"Number of prompts: {len(prompts)}, "
-            f"first frame index: {first_frame_idx}, "
-            f"last frame index: {last_frame_idx}, "
-            f"obj_ids: {obj_ids}"
-        )
+        # Per-object prompt frame (the keyframe SAM2 will start from for that object)
+        obj_prompt_frame = {p["obj_id"]: p["frame_idx"] for p in prompts}
+
+        first_frame_idx = min(p["frame_idx"] for p in prompts)
+        last_frame_idx = max(p["frame_idx"] for p in prompts)
+        frames_count, duration, fps = self._get_video_metadata(context)
 
         frames_to_track = MAX_FRAMES_TO_TRACK
 
-        # Split the video into frames
-        with tempfile.TemporaryDirectory() as temp_dir:
-            # # use persisted dir for debug
-            # temp_dir = '/tmp/frames'
-            # os.makedirs(temp_dir, exist_ok=True)
+        logger.debug(
+            f"Number of prompts: {len(prompts)}, "
+            f"first_frame_idx: {first_frame_idx}, "
+            f"last_frame_idx: {last_frame_idx}, "
+            f"obj_prompt_frame: {obj_prompt_frame}"
+        )
 
-            # get all frames
+        # Split the video into frames — window covers all prompt frames + tracking horizon
+        with tempfile.TemporaryDirectory() as temp_dir:
             frames = list(
                 self.split_frames(
                     video_path,
@@ -310,20 +308,17 @@ class NewModel(LabelStudioMLBase):
             height, width, _ = frames[0][1].shape
             logger.debug(f"Video width={width}, height={height}")
 
-            # get inference state
             inference_state = get_inference_state(temp_dir)
             predictor.reset_state(inference_state)
 
             for prompt in prompts:
-                # multiply points by the frame size
                 prompt["points"][:, 0] *= width
                 prompt["points"][:, 1] *= height
 
-                # SAM2 frame indices are relative to the extracted window (starting at 0),
-                # not absolute video frame numbers.
+                # SAM2 frame indices are relative to the extracted window (starting at 0)
                 relative_frame_idx = prompt["frame_idx"] - first_frame_idx
 
-                _, out_obj_ids, out_mask_logits = predictor.add_new_points(
+                _, _, _ = predictor.add_new_points(
                     inference_state=inference_state,
                     frame_idx=relative_frame_idx,
                     obj_id=obj_ids[prompt["obj_id"]],
@@ -331,64 +326,84 @@ class NewModel(LabelStudioMLBase):
                     labels=prompt["labels"],
                 )
 
-            # Collect propagated sequences per LS object id
+            # Collect propagated sequences per LS object id.
+            # Each object is propagated independently starting from its own prompt
+            # frame so that objects prompted at different frames each get exactly
+            # MAX_FRAMES_TO_TRACK new boxes regardless of other objects' positions.
             per_obj_sequences = {ls_id: [] for ls_id in all_obj_ids}
 
-            logger.info(
-                f"Propagating in video from frame {last_frame_idx} to {last_frame_idx + frames_to_track}"
-            )
-            # SAM2 start_frame_idx must also be relative to the extracted window
-            relative_last_frame_idx = last_frame_idx - first_frame_idx
-            for (
-                out_frame_idx,
-                out_obj_ids_sam,
-                out_mask_logits,
-            ) in predictor.propagate_in_video(
-                inference_state=inference_state,
-                start_frame_idx=relative_last_frame_idx,
-                max_frame_num_to_track=frames_to_track,
-            ):
-                real_frame_idx = out_frame_idx + first_frame_idx
-                for i, out_obj_id in enumerate(out_obj_ids_sam):
-                    mask = (out_mask_logits[i] > 0.0).cpu().numpy()
+            # Track which absolute frame indices have already been collected per
+            # object so we don't duplicate frames when propagation ranges overlap.
+            per_obj_seen_frames = {ls_id: set() for ls_id in all_obj_ids}
 
-                    # to debug, save the mask as an image
-                    # self.dump_image_with_mask(frames[out_frame_idx][1], mask, f'{debug_dir}/{out_frame_idx:05d}_{out_obj_id}.jpg', obj_id=out_obj_id, random_color=True)
+            for ls_id in all_obj_ids:
+                sam_obj_id = obj_ids[ls_id]
+                start_relative = obj_prompt_frame[ls_id] - first_frame_idx
 
-                    bbox = self.convert_mask_to_bbox(mask)
-                    if bbox:
-                        # Reverse-map SAM2 integer id back to the LS string id
-                        ls_id = reverse_obj_ids[out_obj_id]
-                        per_obj_sequences[ls_id].append(
-                            {
-                                "frame": real_frame_idx + 1,
-                                "x": bbox["x"],
-                                "y": bbox["y"],
-                                "width": bbox["width"],
-                                "height": bbox["height"],
-                                "enabled": True,
-                                "rotation": 0,
-                                # Use absolute frame position for accurate timestamps
-                                "time": real_frame_idx / fps,
-                            }
-                        )
+                logger.info(
+                    f"Propagating object {ls_id} (sam_id={sam_obj_id}) "
+                    f"from frame {obj_prompt_frame[ls_id]} "
+                    f"to {obj_prompt_frame[ls_id] + frames_to_track}"
+                )
+
+                for (
+                    out_frame_idx,
+                    out_obj_ids_sam,
+                    out_mask_logits,
+                ) in predictor.propagate_in_video(
+                    inference_state=inference_state,
+                    start_frame_idx=start_relative,
+                    max_frame_num_to_track=frames_to_track,
+                ):
+                    real_frame_idx = out_frame_idx + first_frame_idx
+                    for i, out_obj_id in enumerate(out_obj_ids_sam):
+                        if out_obj_id != sam_obj_id:
+                            continue
+                        if real_frame_idx in per_obj_seen_frames[ls_id]:
+                            continue
+                        per_obj_seen_frames[ls_id].add(real_frame_idx)
+
+                        mask = (out_mask_logits[i] > 0.0).cpu().numpy()
+                        bbox = self.convert_mask_to_bbox(mask)
+                        if bbox:
+                            per_obj_sequences[ls_id].append(
+                                {
+                                    "frame": real_frame_idx + 1,
+                                    "x": bbox["x"],
+                                    "y": bbox["y"],
+                                    "width": bbox["width"],
+                                    "height": bbox["height"],
+                                    "enabled": True,
+                                    "rotation": 0,
+                                    "time": real_frame_idx / fps,
+                                }
+                            )
 
             # Build a lookup of context sequences keyed by LS object id
             context_sequences = {
                 ctx["id"]: ctx["value"]["sequence"] for ctx in context["result"]
             }
 
-            # Emit one result entry per tracked object
+            # Emit one result entry per tracked object.
+            # The context sequence already contains all previously accepted frames;
+            # append only the newly propagated frames so there are no duplicates.
             result_entries = []
             for ls_id in all_obj_ids:
                 original_sequence = context_sequences.get(ls_id, [])
                 propagated_sequence = per_obj_sequences.get(ls_id, [])
+                # Deduplicate: drop propagated frames whose frame number already
+                # appears in the context sequence (avoids re-appending frames that
+                # were propagated in a previous call and saved by the user).
+                existing_frames = {s["frame"] for s in original_sequence}
+                new_frames = [
+                    s for s in propagated_sequence if s["frame"] not in existing_frames
+                ]
                 result_entries.append(
                     {
                         "value": {
                             "framesCount": frames_count,
                             "duration": duration,
-                            "sequence": original_sequence + propagated_sequence,
+                            "sequence": original_sequence + new_frames,
                         },
                         "from_name": from_name,
                         "to_name": to_name,
