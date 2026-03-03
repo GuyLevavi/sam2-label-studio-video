@@ -271,9 +271,13 @@ class NewModel(LabelStudioMLBase):
         prompts = self.get_prompts(context)
         if not prompts:
             return ModelResponse(predictions=[])
-        all_obj_ids = set(p["obj_id"] for p in prompts)
-        # create a map from obj_id to integer
+        all_obj_ids = list(
+            dict.fromkeys(p["obj_id"] for p in prompts)
+        )  # ordered, deduped
+        # SAM2 requires integer object IDs; map LS string ids → contiguous ints
         obj_ids = {obj_id: i for i, obj_id in enumerate(all_obj_ids)}
+        # Reverse map: SAM2 integer → LS string id
+        reverse_obj_ids = {i: obj_id for obj_id, i in obj_ids.items()}
         # find the last frame index
         first_frame_idx = min(p["frame_idx"] for p in prompts) if prompts else 0
         last_frame_idx = max(p["frame_idx"] for p in prompts) if prompts else 0
@@ -327,10 +331,8 @@ class NewModel(LabelStudioMLBase):
                     labels=prompt["labels"],
                 )
 
-            sequence = []
-
-            debug_dir = "./debug-frames"
-            os.makedirs(debug_dir, exist_ok=True)
+            # Collect propagated sequences per LS object id
+            per_obj_sequences = {ls_id: [] for ls_id in all_obj_ids}
 
             logger.info(
                 f"Propagating in video from frame {last_frame_idx} to {last_frame_idx + frames_to_track}"
@@ -339,7 +341,7 @@ class NewModel(LabelStudioMLBase):
             relative_last_frame_idx = last_frame_idx - first_frame_idx
             for (
                 out_frame_idx,
-                out_obj_ids,
+                out_obj_ids_sam,
                 out_mask_logits,
             ) in predictor.propagate_in_video(
                 inference_state=inference_state,
@@ -347,7 +349,7 @@ class NewModel(LabelStudioMLBase):
                 max_frame_num_to_track=frames_to_track,
             ):
                 real_frame_idx = out_frame_idx + first_frame_idx
-                for i, out_obj_id in enumerate(out_obj_ids):
+                for i, out_obj_id in enumerate(out_obj_ids_sam):
                     mask = (out_mask_logits[i] > 0.0).cpu().numpy()
 
                     # to debug, save the mask as an image
@@ -355,7 +357,9 @@ class NewModel(LabelStudioMLBase):
 
                     bbox = self.convert_mask_to_bbox(mask)
                     if bbox:
-                        sequence.append(
+                        # Reverse-map SAM2 integer id back to the LS string id
+                        ls_id = reverse_obj_ids[out_obj_id]
+                        per_obj_sequences[ls_id].append(
                             {
                                 "frame": real_frame_idx + 1,
                                 "x": bbox["x"],
@@ -369,25 +373,32 @@ class NewModel(LabelStudioMLBase):
                             }
                         )
 
-            context_result_sequence = context["result"][0]["value"]["sequence"]
+            # Build a lookup of context sequences keyed by LS object id
+            context_sequences = {
+                ctx["id"]: ctx["value"]["sequence"] for ctx in context["result"]
+            }
 
-            prediction = PredictionValue(
-                result=[
+            # Emit one result entry per tracked object
+            result_entries = []
+            for ls_id in all_obj_ids:
+                original_sequence = context_sequences.get(ls_id, [])
+                propagated_sequence = per_obj_sequences.get(ls_id, [])
+                result_entries.append(
                     {
                         "value": {
                             "framesCount": frames_count,
                             "duration": duration,
-                            "sequence": context_result_sequence + sequence,
+                            "sequence": original_sequence + propagated_sequence,
                         },
-                        "from_name": "box",
-                        "to_name": "video",
+                        "from_name": from_name,
+                        "to_name": to_name,
                         "type": "videorectangle",
                         "origin": "manual",
-                        # TODO: current limitation is tracking only one object
-                        "id": list(all_obj_ids)[0],
+                        "id": ls_id,
                     }
-                ]
-            )
+                )
+
+            prediction = PredictionValue(result=result_entries)
             logger.debug(f"Prediction: {prediction.model_dump()}")
 
             return ModelResponse(predictions=[prediction])
